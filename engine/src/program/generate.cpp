@@ -11915,11 +11915,29 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        // fork patch (cold boot): the CUDA0 profile fill's STRATA_FILL_AHEAD read-ahead (#286 idea), mirrored onto
+        // the stage caches' fill.  STRATA_STAGE_FILL_AHEAD=N asks the OS (fadvise WILLNEED) for the blob N pairs
+        // ahead while this card's blocking copies run, so the mapped reads overlap the H2D copies instead of
+        // faulting one 5 MB blob at a time.  Default 0 = the old serial behavior; it is a separate knob from
+        // STRATA_FILL_AHEAD so the CUDA0 prefill's tuned setting stays independent of this experiment.
+        int64_t stage_ahead = 0;
+        if (srcp == &src && !src.unbuffered()) {
+            const char* v = std::getenv("STRATA_STAGE_FILL_AHEAD");
+            stage_ahead = v == nullptr ? 0 : std::max(0, std::atoi(v));
+            if (stage_ahead > 0 && !src.advise_pairs(st.profile.data(),
+                                                     std::min<int64_t>(stage_ahead, (int64_t) st.profile.size())))
+                stage_ahead = 0;
+        }
+        const auto stage_fill_t0 = std::chrono::steady_clock::now();
+        int64_t stage_fill_bytes = 0;
 #if defined(STRATA_HAVE_Q4S)
         bool st_used_queued = false;
 #endif
-        for (const auto& pr : st.profile) {
+        for (size_t pi = 0; pi < st.profile.size(); ++pi) {
+            const auto& pr = st.profile[pi];
             if (filled >= st.cache.slots()) break;
+            if (stage_ahead > 0 && (int64_t) pi + stage_ahead < (int64_t) st.profile.size())
+                (void) src.advise_pairs(st.profile.data() + pi + stage_ahead, 1);
             const int32_t slot = st.cache.admit(pr.first, pr.second);
             if (slot == strata::core::kNotResident) break;
 #if defined(STRATA_HAVE_Q4S)
@@ -11957,6 +11975,7 @@ int main(int argc, char** argv) {
                              st.dev, (long long) filled, err.c_str());
                 return 1;
             }
+            stage_fill_bytes += (int64_t) lay.blob_bytes(pr.first);
             ++filled;
 #endif
         }
@@ -11964,6 +11983,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA%d: %s\n", st.dev, err.c_str());
             return 1;
         }
+        // fork patch (cold boot): this stage's fill seconds, mirroring CUDA0's pre-fill line ("... in %.1f s
+        // (%.0f MB/s)") - startup fill times were only guessable from journal timestamps between the stage lines
+        const double stage_fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - stage_fill_t0).count();
         // (STRATA_EXPERT_NIBBLE: a converted slot holds 4-bit codes, not the blob's bytes - the 4-bit check below is its check)
         if (filled == 0 || (!nib::layer(st.profile[0].first).on &&
                             !st.cache.verify_slot(st.cache.slot_of(st.profile[0].first, st.profile[0].second),
@@ -11993,9 +12015,10 @@ int main(int argc, char** argv) {
                          ls.size(), nib_c.seconds, (int) pc.first, (int) pc.second);
         }
         std::fprintf(stderr, "strata generate: layer split: CUDA%d runs layers %lld-%lld, expert cache %lld slots "
-                             "(%.2f GiB), %lld of its %zu profiled pairs; slot 0 verified\n",
+                             "(%.2f GiB), %lld of its %zu profiled pairs in %.1f s (%.0f MB/s); slot 0 verified\n",
                      st.dev, (long long) st.lb, (long long) (st.le - 1), (long long) st.cache.slots(), st.cache.gib(),
-                     (long long) filled, st.profile.size());
+                     (long long) filled, st.profile.size(), stage_fill_s,
+                     stage_fill_s > 0 ? (double) stage_fill_bytes / 1e6 / stage_fill_s : 0.0);
     }
     if (multi_gpu)
         std::fprintf(stderr, "strata generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
