@@ -11527,7 +11527,7 @@ int main(int argc, char** argv) {
     // STRATA_EXPERT_NIBBLE: each cache's converted slots (RECHECK reads them per request)
     NibbleCache nib_x;
     std::vector<NibbleCache> nib_st;
-    nib_st.reserve(stages.size());
+    nib_st.resize(stages.size());   // fork patch: indexed by stage (was emplace_back) so the parallel fill stays race-free
     if (profile.empty() && native_pack &&
         xcache.slots() >= g.n_layers * g.n_expert && srcp != nullptr && !o.no_pool) {
         profile.reserve((size_t) (g.n_layers * g.n_expert));
@@ -11820,8 +11820,12 @@ int main(int argc, char** argv) {
         }
     }
 
-    for (auto& stp : stages) {
-        GpuStage& st = *stp;
+    // fork patch (cold boot): the stage caches' fills are independent per card (each owns its cache, its
+    // stream and its device context), so STRATA_STAGE_FILL_PARALLEL=1 fills them on one thread each.  The
+    // cards then keep the single NVMe read stream busy while another card's blocking copy runs; the reads
+    // overlap the H2D copies across cards.  Default 0 = the old serial per-card fill.
+    auto fill_one = [&](size_t idx) -> bool {
+        GpuStage& st = *stages[idx];
         const auto& lay = strata::kernels::cpu::expert_layout();
         // the drafter and the head are already allocated by now (they load above, before this), so what is left
         // to hold back is the windows - and `free_b` has already lost the drafter.  Not the draft head and its
@@ -11903,16 +11907,16 @@ int main(int argc, char** argv) {
         if (!stage_open) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d expert cache: %s\n", st.dev,
                          sized.empty() ? "no room" : err.c_str());
-            return 1;
+            return false;
         }
         int64_t filled = 0;
-        NibbleCache& nib_c = nib_st.emplace_back();   // STRATA_EXPERT_NIBBLE: this stage's converted slots
+        NibbleCache& nib_c = nib_st[idx];   // STRATA_EXPERT_NIBBLE: this stage's converted slots
         if (nib::any_on()) {
             int64_t conv = 0;
             for (const auto& pr : st.profile) conv += nib::layer(pr.first).on ? 1 : 0;
             if (conv > 0 && !nib_c.begin(st.cache, conv, err)) {
                 std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA%d: %s\n", st.dev, err.c_str());
-                return 1;
+                return false;
             }
         }
         // fork patch (cold boot): the CUDA0 profile fill's STRATA_FILL_AHEAD read-ahead (#286 idea), mirrored onto
@@ -11973,7 +11977,7 @@ int main(int argc, char** argv) {
                                            : st.cache.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first)))) {
                 std::fprintf(stderr, "strata generate: layer split, CUDA%d profile fill failed at pair %lld: %s\n",
                              st.dev, (long long) filled, err.c_str());
-                return 1;
+                return false;
             }
             stage_fill_bytes += (int64_t) lay.blob_bytes(pr.first);
             ++filled;
@@ -11981,7 +11985,7 @@ int main(int argc, char** argv) {
         }
         if (nib_c.active() && !nib_c.finish(err)) {
             std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA%d: %s\n", st.dev, err.c_str());
-            return 1;
+            return false;
         }
         // fork patch (cold boot): this stage's fill seconds, mirroring CUDA0's pre-fill line ("... in %.1f s
         // (%.0f MB/s)") - startup fill times were only guessable from journal timestamps between the stage lines
@@ -11997,7 +12001,7 @@ int main(int argc, char** argv) {
 #endif
             std::fprintf(stderr, "strata generate: layer split, CUDA%d expert cache: %s\n", st.dev,
                          filled == 0 ? "nothing filled" : err.c_str());
-            return 1;
+            return false;
         }
         if (nib_c.active() && nib_c.n > 0) {   // STRATA_EXPERT_NIBBLE: as CUDA0's above
             size_t c = 0;
@@ -12005,7 +12009,7 @@ int main(int argc, char** argv) {
             const auto& pc = st.profile[c];
             if (!nib_c.check(pc.first, pc.second, srcp->blob_stable(pc.first, pc.second), err)) {
                 std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA%d: %s\n", st.dev, err.c_str());
-                return 1;
+                return false;
             }
             std::set<int32_t> ls;
             for (const auto& pr : nib_c.pairs) ls.insert(pr.first);
@@ -12019,6 +12023,20 @@ int main(int argc, char** argv) {
                      st.dev, (long long) st.lb, (long long) (st.le - 1), (long long) st.cache.slots(), st.cache.gib(),
                      (long long) filled, st.profile.size(), stage_fill_s,
                      stage_fill_s > 0 ? (double) stage_fill_bytes / 1e6 / stage_fill_s : 0.0);
+        return true;
+    };
+    const char* par_v = std::getenv("STRATA_STAGE_FILL_PARALLEL");
+    const bool stages_parallel = par_v != nullptr && std::atoi(par_v) != 0 && stages.size() > 1 &&
+                                 srcp == &src && !src.unbuffered();
+    if (stages_parallel) {
+        std::vector<std::thread> fth;
+        std::vector<bool> fok(stages.size(), false);
+        for (size_t i = 0; i < stages.size(); ++i) fth.emplace_back([&, i] { fok[i] = fill_one(i); });
+        for (auto& t : fth) t.join();
+        for (bool good : fok) if (!good) return 1;
+    } else {
+        for (size_t i = 0; i < stages.size(); ++i)
+            if (!fill_one(i)) return 1;
     }
     if (multi_gpu)
         std::fprintf(stderr, "strata generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
